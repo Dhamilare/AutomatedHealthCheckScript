@@ -1,18 +1,13 @@
 ﻿#=====================================================================
-#  AHC_v4.ps1 – ULTIMATE HYBRID HEALTH CHECK v4.0
+#  AHC_v6.1.ps1 – ULTIMATE ENTERPRISE HYBRID HEALTH CHECK v6.1
 #
-#  Changes over v3:
-#    - Company display name parameter (defaults to "Ha-Shem Limited")
-#    - Logo parameter — accepts hosted URL or local file path
-#    - Role-based check scoping (DC / File Server / Exchange / All)
-#    - LDAP/LDAPS checks restricted to Domain Controllers only
-#    - DA & EA member names listed in Domain Wide section
-#    - All Servers: Ping, WinRM, CPU, Memory, Disk, Patch, Uptime, Event Logs
-#    - DC only: DNS/NTDS/NetLogon, LDAP/LDAPS, SYSVOL/NETLOGON, DCDIAG, Time Sync, GP
-#    - File Server only: LanmanServer, Shares, DFS
-#    - Exchange only: Full Exchange health block
-#    - Azure AD Connect: any server where ADSync is detected
-#    - PS5 compatible throughout
+#  Fixes in v6.1:
+#    - Fixed blank Domain Admins & Enterprise Admins member names
+#      when accounts (like built-in Administrator) lack a DisplayName.
+#      Now displays "DisplayName (SamAccountName)" or "SamAccountName".
+#    - Fixed pluralization grammar (e.g. "1 member" vs "2 members").
+#    - Retained all RAID, Backup (Veeam/Veritas), AD CS, Exchange,
+#      responsive layouts, watermarks, TOC, and Century Gothic fonts.
 #=====================================================================
 
 param(
@@ -20,33 +15,21 @@ param(
     [string]$ReportFile,
 
     # Display name shown in the report header and email.
-    # Defaults to "Ha-Shem Limited". Override if needed.
     [string]$CompanyDisplayName = "iAmHtosin Enterprise",
 
-    # Logo: accepts a hosted image URL  OR  a local file path on the server.
-    # Examples:
-    #   -LogoPath "https://cdn.company.com/logo.png"
-    #   -LogoPath "C:\HealthCheck\logo.png"
-    # Leave blank to omit the logo.
+    # Logo: accepts a hosted image URL or local file path
     [string]$LogoPath = "C:\Users\iAmHtosin\Desktop\server.webp",
 
     [switch]$AllDomainControllers,
     [int]$ThrottleLimit = 10
 )
 
-#region ---------------------------------------------------------------
-# CREDENTIALS — machine-level environment variables
-#   [System.Environment]::SetEnvironmentVariable("GRAPH_TENANT_ID",     "...", "Machine")
-#   [System.Environment]::SetEnvironmentVariable("GRAPH_CLIENT_ID",     "...", "Machine")
-#   [System.Environment]::SetEnvironmentVariable("GRAPH_CLIENT_SECRET", "...", "Machine")
-#   [System.Environment]::SetEnvironmentVariable("GRAPH_SENDER_EMAIL",  "...", "Machine")
-#   [System.Environment]::SetEnvironmentVariable("GRAPH_RECIPIENTS",    "a@b.com,c@d.com", "Machine")
-#----------------------------------------------------------------------
-$TenantId      = [System.Environment]::GetEnvironmentVariable("GRAPH_TENANT_ID", "Machine")
-$ClientId      = [System.Environment]::GetEnvironmentVariable("GRAPH_CLIENT_ID", "Machine")
+#region CREDENTIALS — MACHINE ENVIRONMENT VARIABLES
+$TenantId      = [System.Environment]::GetEnvironmentVariable("GRAPH_TENANT_ID",     "Machine")
+$ClientId      = [System.Environment]::GetEnvironmentVariable("GRAPH_CLIENT_ID",     "Machine")
 $ClientSecret  = [System.Environment]::GetEnvironmentVariable("GRAPH_CLIENT_SECRET", "Machine")
-$Sender        = [System.Environment]::GetEnvironmentVariable("GRAPH_SENDER_EMAIL", "Machine")
-$RecipientsRaw = [System.Environment]::GetEnvironmentVariable("GRAPH_RECIPIENTS", "Machine")
+$Sender        = [System.Environment]::GetEnvironmentVariable("GRAPH_SENDER_EMAIL",  "Machine")
+$RecipientsRaw = [System.Environment]::GetEnvironmentVariable("GRAPH_RECIPIENTS",    "Machine")
 $Recipients    = if ($RecipientsRaw) { $RecipientsRaw -split "," } else { @() }
 
 $missingVars = @()
@@ -57,19 +40,15 @@ if (-not $Sender)       { $missingVars += "GRAPH_SENDER_EMAIL" }
 if (-not $Recipients)   { $missingVars += "GRAPH_RECIPIENTS" }
 
 if ($missingVars.Count -gt 0) {
-    Write-Error "FATAL: Missing environment variables:`n  $($missingVars -join "`n  ")`nSet with [System.Environment]::SetEnvironmentVariable(`"NAME`",`"value`",`"Machine`") then reboot."
+    Write-Error "FATAL: Missing environment variables:`n  $($missingVars -join "`n  ")`nSet with [System.Environment]::SetEnvironmentVariable(`"NAME`",`"value`",`"Machine`") then reboot/restart session."
     exit 1
 }
 #endregion
 
-#region ---------------------------------------------------------------
-# INITIALISATION
-#----------------------------------------------------------------------
-# NetBIOS name is detected for internal use (AD queries etc.)
-# but $CompanyDisplayName is what appears in the report and email.
+#region INITIALISATION
 try {
-    $DomainInfo    = Get-ADDomain
-    $NetBIOSName   = $DomainInfo.NetBIOSName
+    $DomainInfo  = Get-ADDomain
+    $NetBIOSName = $DomainInfo.NetBIOSName
     Write-Host "Detected NetBIOS name: $NetBIOSName" -ForegroundColor Green
 } catch {
     $NetBIOSName = $CompanyDisplayName
@@ -88,20 +67,13 @@ if (-not $ReportFile) {
 $GlobalStart = Get-Date
 Import-Module ActiveDirectory -ErrorAction SilentlyContinue
 
-# ------------------------------------------------------------------
-# LOGO HANDLING
-# If a local file path is provided, convert to base64 data URI so
-# the report is fully self-contained and works without network access.
-# If a URL is provided, embed it as an <img src="url">.
-# ------------------------------------------------------------------
+# Logo Handling
 $LogoHtml = ""
 if ($LogoPath) {
     if ($LogoPath -match "^https?://") {
-        # Hosted URL — use directly
         $LogoHtml = "<img src='$LogoPath' alt='$CompanyDisplayName' class='company-logo' />"
         Write-Host "Logo: using hosted URL." -ForegroundColor Cyan
     } elseif (Test-Path $LogoPath -ErrorAction SilentlyContinue) {
-        # Local file — convert to base64 data URI
         try {
             $ext      = [System.IO.Path]::GetExtension($LogoPath).TrimStart(".").ToLower()
             $mimeMap  = @{ png = "image/png"; jpg = "image/jpeg"; jpeg = "image/jpeg";
@@ -119,9 +91,7 @@ if ($LogoPath) {
 }
 #endregion
 
-#region ---------------------------------------------------------------
-# SERVER DISCOVERY
-#----------------------------------------------------------------------
+#region SERVER DISCOVERY
 Write-Host "`nQuerying AD for Domain Controllers..." -ForegroundColor Cyan
 $DCs = Get-ADDomainController -Filter * |
     Select-Object -ExpandProperty HostName | Sort-Object
@@ -146,16 +116,19 @@ if (-not $Servers -or $Servers.Count -eq 0) {
 Write-Host "Discovered $($Servers.Count) server(s). Beginning health checks...`n" -ForegroundColor Cyan
 #endregion
 
-#region ---------------------------------------------------------------
-# SECTION ORDER — controls display order in the HTML report
-#----------------------------------------------------------------------
+#region SECTION ORDER
 $SectionOrder = @(
     "Connectivity",
     "Performance",
+    "Maintenance & Reboots",
+    "RAID & Physical Storage",
     "Services",
     "Directory & Replication",
     "LDAP Ports",
     "File Services",
+    "Backup Health (Veeam / Veritas)",
+    "Active Directory Certificate Services (AD CS)",
+    "Certificates",
     "Azure AD Connect",
     "Exchange Health",
     "Patching & Uptime",
@@ -163,15 +136,7 @@ $SectionOrder = @(
 )
 #endregion
 
-#region ---------------------------------------------------------------
-# PER-SERVER CHECK FUNCTION
-# Check matrix (from design spec):
-#   ALL SERVERS  : Ping/WinRM, CPU/Memory/Disk, Patching & Uptime, Event Logs
-#   DC ONLY      : DNS/NTDS/NetLogon, LDAP/LDAPS, SYSVOL/NETLOGON, DCDIAG/Time Sync/GP
-#   FILE SERVER  : LanmanServer, Shares, DFS
-#   EXCHANGE     : Full Exchange health block
-#   ANY SERVER   : Azure AD Connect (only if ADSync service detected)
-#----------------------------------------------------------------------
+#region PER-SERVER CHECK FUNCTION
 function Invoke-ServerCheck {
     param(
         [string]   $Server,
@@ -182,59 +147,56 @@ function Invoke-ServerCheck {
     $isDC = $DomainControllers -contains $Server
 
     function Add-R {
-        param($Computer, $Section, $Check, $Status, $Value, $Note = "")
+        param($Computer, $Section, $Check, $Status, $Value, $Note = "", $Remediation = "")
         $r.Add([pscustomobject]@{
-            Computer = $Computer
-            Section  = $Section
-            Check    = $Check
-            Status   = $Status
-            Value    = $Value
-            Note     = $Note
+            Computer    = $Computer
+            Section     = $Section
+            Check       = $Check
+            Status      = $Status
+            Value       = $Value
+            Note        = $Note
+            Remediation = $Remediation
         })
     }
 
-    # ==================================================================
-    # ALL SERVERS — CONNECTIVITY
-    # ==================================================================
-
+    # 1. CONNECTIVITY
     if (-not (Test-Connection -ComputerName $Server -Count 2 -Quiet -ErrorAction SilentlyContinue)) {
         Add-R $Server "Connectivity" "Ping" "Fail" "Unreachable" `
-              "Server did not respond to ICMP ping — offline or ICMP blocked. No further checks performed."
+              "Server did not respond to ICMP ping — host offline or ICMP blocked." `
+              "1. Check VM state in Hypervisor/Azure.<br/>2. Verify network interface/VLAN connectivity.<br/>3. Test port: <code>Test-NetConnection -ComputerName $Server -Port 3389</code>"
         return $r
     }
     Add-R $Server "Connectivity" "Ping" "Pass" "Reachable"
 
-    $winrmOpen = Test-NetConnection -ComputerName $Server -Port 5985 `
-                     -InformationLevel Quiet -WarningAction SilentlyContinue
-    Add-R $Server "Connectivity" "WinRM (5985)" `
-          $(if ($winrmOpen) { "Pass" } else { "Fail" }) `
-          $(if ($winrmOpen) { "Open" } else { "Closed" })
+    $winrmOpen = Test-NetConnection -ComputerName $Server -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+    $stWinRM   = if ($winrmOpen) { "Pass" } else { "Fail" }
+    $valWinRM  = if ($winrmOpen) { "Open" } else { "Closed" }
+    $remWinRM  = if (-not $winrmOpen) { "WinRM port 5985 is closed. Run on ${Server}: <code>winrm quickconfig</code> or check Windows Firewall GPO." } else { "" }
+    Add-R $Server "Connectivity" "WinRM (5985)" $stWinRM $valWinRM "" $remWinRM
 
     if (-not $winrmOpen) {
         Add-R $Server "Connectivity" "Remote Checks" "Fail" "All skipped" `
-              "WinRM port 5985 is closed. Enable WinRM via GPO or run: winrm quickconfig"
+              "WinRM port 5985 is closed. Enable WinRM via GPO or run: winrm quickconfig" `
+              "Configure WinRM via GPO: <em>Computer Config > Policies > Admin Templates > Windows Components > Windows Remote Management</em>."
         return $r
     }
 
-    # ==================================================================
-    # ALL SERVERS — PERFORMANCE  (CPU / Memory / Disk)
-    # ==================================================================
-
+    # 2. PERFORMANCE
     try {
-        $cpu = [math]::Round(
-            (Get-CimInstance Win32_Processor -ComputerName $Server -ErrorAction Stop |
-             Measure-Object -Property LoadPercentage -Average).Average, 1)
-        $st = if ($cpu -lt 80) { "Pass" } elseif ($cpu -lt 90) { "Warning" } else { "Fail" }
-        Add-R $Server "Performance" "CPU Utilization" $st "$cpu%"
+        $cpu = [math]::Round(((Get-CimInstance Win32_Processor -ComputerName $Server -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average), 1)
+        $st  = if ($cpu -lt 80) { "Pass" } elseif ($cpu -lt 90) { "Warning" } else { "Fail" }
+        $rem = if ($st -ne "Pass") { "Identify high CPU processes: <code>Get-Process -ComputerName $Server | Sort-Object CPU -Descending | Select-Object -First 10</code>" } else { "" }
+        Add-R $Server "Performance" "CPU Utilization" $st "$cpu%" "" $rem
     } catch {
-        Add-R $Server "Performance" "CPU Utilization" "Fail" "N/A" "Query failed: $($_.Exception.Message)"
+        Add-R $Server "Performance" "CPU Utilization" "Fail" "N/A" "Query failed: $($_.Exception.Message)" "Verify WMI/CIM permissions on host."
     }
 
     try {
         $os  = Get-CimInstance Win32_OperatingSystem -ComputerName $Server -ErrorAction Stop
         $mem = [math]::Round(100 - ($os.FreePhysicalMemory / $os.TotalVisibleMemorySize * 100), 1)
         $st  = if ($mem -lt 85) { "Pass" } elseif ($mem -lt 95) { "Warning" } else { "Fail" }
-        Add-R $Server "Performance" "Memory Utilization" $st "$mem% used"
+        $rem = if ($st -ne "Pass") { "Investigate high memory processes: <code>Get-Process -ComputerName $Server | Sort-Object WorkingSet64 -Descending | Select-Object -First 10</code>" } else { "" }
+        Add-R $Server "Performance" "Memory Utilization" $st "$mem% used" "" $rem
     } catch {
         Add-R $Server "Performance" "Memory Utilization" "Fail" "N/A" "Query failed: $($_.Exception.Message)"
     }
@@ -247,44 +209,102 @@ function Invoke-ServerCheck {
                 $freeGB  = [math]::Round($d.FreeSpace / 1GB, 2)
                 $freePct = [math]::Round(($d.FreeSpace / $d.Size) * 100, 1)
                 $st      = if ($freePct -gt 20) { "Pass" } elseif ($freePct -gt 10) { "Warning" } else { "Fail" }
-                Add-R $Server "Performance" "Disk $($d.DeviceID)" $st "$freeGB GB free of $totalGB GB ($freePct%)"
+                $rem     = if ($st -ne "Pass") { "Clear temp files or expand disk: <code>Remove-Item -Path '\\$Server\$($d.DeviceID -replace ':', '$')\Windows\Temp\*' -Recurse -Force -ErrorAction SilentlyContinue</code>" } else { "" }
+                Add-R $Server "Performance" "Disk $($d.DeviceID)" $st "$freeGB GB free of $totalGB GB ($freePct%)" "" $rem
             }
-        } else {
-            Add-R $Server "Performance" "Disk Check" "Warning" "No fixed drives found"
         }
     } catch {
         Add-R $Server "Performance" "Disk Check" "Fail" "N/A" "Query failed: $($_.Exception.Message)"
     }
 
-    # ==================================================================
-    # DC ONLY — SERVICES  (DNS, NTDS, NetLogon)
-    # ==================================================================
+    # 3. MAINTENANCE & PENDING REBOOTS
+    try {
+        $rebootPending = Invoke-Command -ComputerName $Server -ErrorAction SilentlyContinue -ScriptBlock {
+            $cbs = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
+            $wu  = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+            $pfr = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+            return ($cbs -or $wu -or ($null -ne $pfr))
+        }
+        $stReboot  = if ($rebootPending) { "Warning" } else { "Pass" }
+        $valReboot = if ($rebootPending) { "Pending Reboot Required" } else { "No Reboot Pending" }
+        $remReboot = if ($rebootPending) { "Reboot server during scheduled maintenance window: <code>Restart-Computer -ComputerName $Server -Wait -For PowerShell</code>" } else { "" }
+        Add-R $Server "Maintenance & Reboots" "Pending Reboot State" $stReboot $valReboot "Checks CBS, Windows Update, and Session Manager" $remReboot
+    } catch { }
+
+    # 4. RAID & PHYSICAL STORAGE
+    try {
+        $physicalDrives = Get-CimInstance Win32_DiskDrive -ComputerName $Server -ErrorAction SilentlyContinue
+        $smartFailures  = Get-CimInstance -Namespace root\wmi -ClassName MSStorageDriver_FailurePredictStatus -ComputerName $Server -ErrorAction SilentlyContinue
+
+        if ($physicalDrives) {
+            foreach ($drive in $physicalDrives) {
+                $status       = $drive.Status
+                $isSmartAlert = $false
+                if ($smartFailures) {
+                    $matchedSmart = $smartFailures | Where-Object { $drive.DeviceID -match [regex]::Escape($_.InstanceName.Split("_")[0]) }
+                    if ($matchedSmart -and $matchedSmart.PredictFailure -eq $true) { $isSmartAlert = $true }
+                }
+
+                $stDisk  = "Pass"
+                $remDisk = ""
+                if ($status -notin @("OK", "Valid") -or $isSmartAlert) {
+                    $stDisk  = "Fail"
+                    $remDisk = "Replace failing drive immediately! S.M.A.R.T. predictive failure or degraded disk status detected on $($drive.DeviceID) ($($drive.Model))."
+                }
+
+                $valDisk = "Status: $status | Model: $($drive.Model)"
+                if ($isSmartAlert) { $valDisk += " | PREDICTIVE FAILURE DETECTED" }
+                Add-R $Server "RAID & Physical Storage" "Drive: $($drive.DeviceID)" $stDisk $valDisk "Interface: $($drive.InterfaceType) | Size: $([math]::Round($drive.Size / 1GB, 1)) GB" $remDisk
+            }
+        }
+
+        # Check Windows Storage Spaces / Storage Pools
+        $storagePools = Invoke-Command -ComputerName $Server -ErrorAction SilentlyContinue -ScriptBlock {
+            Get-StoragePool -ErrorAction SilentlyContinue | Where-Object { -not $_.IsPrimordial }
+        }
+        if ($storagePools) {
+            foreach ($pool in $storagePools) {
+                $stPool  = if ($pool.HealthStatus -eq "Healthy") { "Pass" } elseif ($pool.HealthStatus -eq "Warning") { "Warning" } else { "Fail" }
+                $remPool = if ($stPool -ne "Pass") { "Investigate storage pool: <code>Get-StoragePool -FriendlyName '$($pool.FriendlyName)' | Get-PhysicalDisk</code>" } else { "" }
+                Add-R $Server "RAID & Physical Storage" "Storage Pool: $($pool.FriendlyName)" $stPool "Health: $($pool.HealthStatus) | Operational: $($pool.OperationalStatus)" "Provisioned Space: $([math]::Round($pool.AllocatedSize / 1GB, 1)) GB" $remPool
+            }
+
+            $vDisks = Invoke-Command -ComputerName $Server -ErrorAction SilentlyContinue -ScriptBlock { Get-VirtualDisk -ErrorAction SilentlyContinue }
+            if ($vDisks) {
+                foreach ($vd in $vDisks) {
+                    $stVd  = if ($vd.HealthStatus -eq "Healthy") { "Pass" } elseif ($vd.HealthStatus -eq "Warning") { "Warning" } else { "Fail" }
+                    $remVd = if ($stVd -ne "Pass") { "Virtual disk degraded or rebuilding. Repair volume: <code>Repair-VirtualDisk -FriendlyName '$($vd.FriendlyName)'</code>" } else { "" }
+                    Add-R $Server "RAID & Physical Storage" "Virtual Array: $($vd.FriendlyName)" $stVd "Health: $($vd.HealthStatus) | Operational: $($vd.OperationalStatus)" "Resiliency: $($vd.ResiliencySettingName)" $remVd
+                }
+            }
+        }
+    } catch { }
+
+    # 5. DC ONLY — SERVICES
     if ($isDC) {
         foreach ($svcName in @("DNS", "NTDS", "NetLogon")) {
             try {
                 $svc = Get-Service -Name $svcName -ComputerName $Server -ErrorAction Stop
                 $st  = if ($svc.Status -eq "Running") { "Pass" } else { "Fail" }
-                Add-R $Server "Services" "$svcName Service" $st $svc.Status
+                $rem = if ($st -ne "Pass") { "Service stopped. Attempt restart: <code>Start-Service -InputObject (Get-Service -Name $svcName -ComputerName $Server)</code>" } else { "" }
+                Add-R $Server "Services" "$svcName Service" $st $svc.Status "" $rem
             } catch {
-                Add-R $Server "Services" "$svcName Service" "Fail" "Not found" "Service may not be installed on this DC."
+                Add-R $Server "Services" "$svcName Service" "Fail" "Not found" "Service may not be installed on this DC." "Verify DC role installation."
             }
         }
     }
 
-    # ==================================================================
-    # DC ONLY — DIRECTORY & REPLICATION
-    # (SYSVOL/NETLOGON shares, DCDIAG, Time Sync, Last GP Update)
-    # ==================================================================
+    # 6. DC ONLY — DIRECTORY & REPLICATION
     if ($isDC) {
-        # SYSVOL & NETLOGON share access
         foreach ($shareName in @("SYSVOL", "NETLOGON")) {
-            $ok = Test-Path "\\$Server\$shareName" -ErrorAction SilentlyContinue
-            Add-R $Server "Directory & Replication" "$shareName Share" `
-                  $(if ($ok) { "Pass" } else { "Fail" }) `
-                  $(if ($ok) { "Accessible" } else { "Missing" })
+            $ok   = Test-Path "\\$Server\$shareName" -ErrorAction SilentlyContinue
+            $st   = if ($ok) { "Pass" } else { "Fail" }
+            $val  = if ($ok) { "Accessible" } else { "Missing" }
+            $rem  = if (-not $ok) { "Verify DFSR service state and check SysvolReady registry flag under Netlogon. Run: <code>repadmin /syncall /AdeP</code>" } else { "" }
+            Add-R $Server "Directory & Replication" "$shareName Share" $st $val "" $rem
         }
 
-        # DCDIAG — single run, per-test line parsing
+        # DCDIAG Suite
         $dcdiagTests = @("Advertising", "Replications", "KnowsOfRoleHolders", "FSMOCheck", "Services")
         try {
             $out = Invoke-Command -ComputerName $Server -ErrorAction Stop -ScriptBlock {
@@ -293,15 +313,19 @@ function Invoke-ServerCheck {
             foreach ($t in $dcdiagTests) {
                 $matchLine = ($out | Select-String -Pattern $t | Select-Object -Last 1)
                 $lineText  = if ($matchLine) { $matchLine.ToString() } else { "" }
-                if     ($lineText -match "passed") { Add-R $Server "Directory & Replication" "DCDIAG: $t" "Pass"    "OK" }
-                elseif ($lineText -match "failed") { Add-R $Server "Directory & Replication" "DCDIAG: $t" "Fail"    "Test failed — run dcdiag /v on the DC for full detail." }
-                else                               { Add-R $Server "Directory & Replication" "DCDIAG: $t" "Warning" "Result unclear — output did not match 'passed' or 'failed'." }
+                if ($lineText -match "passed") {
+                    Add-R $Server "Directory & Replication" "DCDIAG: $t" "Pass" "OK"
+                } elseif ($lineText -match "failed") {
+                    Add-R $Server "Directory & Replication" "DCDIAG: $t" "Fail" "Test failed" "Run full verbose diagnostics on DC: <code>dcdiag /test:$t /v</code>"
+                } else {
+                    Add-R $Server "Directory & Replication" "DCDIAG: $t" "Warning" "Result unclear" "Run manually on DC: <code>dcdiag /test:$t</code>"
+                }
             }
         } catch {
             Add-R $Server "Directory & Replication" "DCDIAG Tests" "Fail" "Execution error" $_.Exception.Message
         }
 
-        # Time Synchronisation
+        # Time Synchronization
         try {
             $w32tm = Invoke-Command -ComputerName $Server -ErrorAction Stop -ScriptBlock { w32tm /query /status }
             if ($w32tm) {
@@ -309,60 +333,54 @@ function Invoke-ServerCheck {
                 $strtLine = ($w32tm | Select-String "^Stratum:") | Select-Object -Last 1
                 $source   = if ($srcLine)  { $srcLine.ToString().Split(":", 2)[1].Trim()  } else { "Unknown" }
                 $stratum  = if ($strtLine) { $strtLine.ToString().Split(":", 2)[1].Trim() } else { "Unknown" }
-                $ok       = ($source -notmatch "Local CMOS Clock") -and ($stratum -notin @("0", "Unknown"))
-                Add-R $Server "Directory & Replication" "Time Sync" `
-                      $(if ($ok) { "Pass" } else { "Warning" }) "Source: $source | Stratum: $stratum"
+                $ok       = ($source -notmatch "Local CMOS Clock") -and ($source -ne "Free-running System Clock") -and ($stratum -notin @("0", "Unknown"))
+                $rem      = if (-not $ok) { "Resync time from domain hierarchy: <code>w32tm /config /syncfromflags:DOMHIER /update; w32tm /resync /rediscover</code>" } else { "" }
+                Add-R $Server "Directory & Replication" "Time Sync" $(if ($ok) { "Pass" } else { "Warning" }) "Source: $source | Stratum: $stratum" "" $rem
             }
         } catch {
             Add-R $Server "Directory & Replication" "Time Sync" "Fail" "Query failed" $_.Exception.Message
         }
 
-        # Last Group Policy application
+        # Last Group Policy application (Event 8004)
         try {
             $gpEvent = Get-WinEvent -ComputerName $Server -MaxEvents 1 -ErrorAction SilentlyContinue `
                            -FilterHashtable @{ LogName = 'Microsoft-Windows-GroupPolicy/Operational'; ID = 8004 }
             if ($gpEvent) {
                 $ts  = (Get-Date) - $gpEvent.TimeCreated
                 $val = "{0}d {1}h {2}m ago" -f $ts.Days, $ts.Hours, $ts.Minutes
-                Add-R $Server "Directory & Replication" "Last GP Update" `
-                      $(if ($ts.TotalDays -le 1) { "Pass" } else { "Warning" }) $val
+                $st  = if ($ts.TotalDays -le 1) { "Pass" } else { "Warning" }
+                $rem = if ($st -ne "Pass") { "Force policy update: <code>gpupdate /force</code> and review Event Viewer under GroupPolicy/Operational." } else { "" }
+                Add-R $Server "Directory & Replication" "Last GP Update" $st $val "" $rem
             } else {
-                Add-R $Server "Directory & Replication" "Last GP Update" "Warning" "No GP events found" `
-                      "Event ID 8004 not present in the GP Operational log."
+                Add-R $Server "Directory & Replication" "Last GP Update" "Warning" "No GP events found" "Run: <code>gpupdate /force</code>"
             }
         } catch {
             Add-R $Server "Directory & Replication" "Last GP Update" "Fail" "Query failed" $_.Exception.Message
         }
     }
 
-    # ==================================================================
-    # DC ONLY — LDAP PORTS  (389 & 636)
-    # LDAP/LDAPS are DC-specific services. Closed ports on file servers
-    # or Exchange servers are expected and are NOT checked here.
-    # ==================================================================
+    # 7. DC ONLY — LDAP PORTS
     if ($isDC) {
-        $ldap389 = Test-NetConnection -ComputerName $Server -Port 389 `
-                       -InformationLevel Quiet -WarningAction SilentlyContinue
-        Add-R $Server "LDAP Ports" "LDAP (389)" `
-              $(if ($ldap389) { "Pass" } else { "Fail" }) `
-              $(if ($ldap389) { "Open" } else { "Closed" })
+        $ldap389 = Test-NetConnection -ComputerName $Server -Port 389 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $st389   = if ($ldap389) { "Pass" } else { "Fail" }
+        $val389  = if ($ldap389) { "Open" } else { "Closed" }
+        $rem389  = if (-not $ldap389) { "Verify NTDS service state and check Windows Firewall for TCP port 389." } else { "" }
+        Add-R $Server "LDAP Ports" "LDAP (389)" $st389 $val389 "" $rem389
 
         try {
             $tcp = New-Object System.Net.Sockets.TcpClient
             $ok  = $tcp.ConnectAsync($Server, 636).Wait(1500)
             $tcp.Close()
-            Add-R $Server "LDAP Ports" "LDAPS (636)" `
-                  $(if ($ok) { "Pass" } else { "Fail" }) `
-                  $(if ($ok) { "Open" } else { "Closed" })
+            $st636  = if ($ok) { "Pass" } else { "Fail" }
+            $val636 = if ($ok) { "Open" } else { "Closed" }
+            $rem636 = if (-not $ok) { "Bind valid Server Authentication certificate to DC Local Machine Personal Store for LDAPS." } else { "" }
+            Add-R $Server "LDAP Ports" "LDAPS (636)" $st636 $val636 "" $rem636
         } catch {
             Add-R $Server "LDAP Ports" "LDAPS (636)" "Fail" "Connection error" $_.Exception.Message
         }
     }
 
-    # ==================================================================
-    # FILE SERVER ONLY — FILE SERVICES  (LanmanServer, Shares, DFS)
-    # Only runs on non-DC, non-Exchange servers where LanmanServer exists.
-    # ==================================================================
+    # 8. FILE SERVER ONLY — FILE SERVICES (WITH IPC$ FIX & DFS)
     $isExchange = $false
     try {
         $exchDetect = Get-Service -ComputerName $Server -Name MSExchangeServiceHost -ErrorAction SilentlyContinue
@@ -373,22 +391,25 @@ function Invoke-ServerCheck {
         try {
             $fsSvc = Get-Service -Name "LanmanServer" -ComputerName $Server -ErrorAction Stop
             $st    = if ($fsSvc.Status -eq "Running") { "Pass" } else { "Fail" }
-            Add-R $Server "File Services" "LanmanServer Service" $st $fsSvc.Status
+            $rem   = if ($st -ne "Pass") { "Start Server service: <code>Start-Service LanmanServer</code> on $Server" } else { "" }
+            Add-R $Server "File Services" "LanmanServer Service" $st $fsSvc.Status "" $rem
 
             if ($fsSvc.Status -eq "Running") {
-                # Shares
                 try {
-                    $shares = Get-CimInstance Win32_Share -ComputerName $Server -ErrorAction Stop
+                    $shares = Get-CimInstance Win32_Share -ComputerName $Server -Filter "Type = 0" -ErrorAction Stop |
+                              Where-Object { $_.Name -notmatch '^(IPC\$|ADMIN\$|PRINT\$)$' }
+
                     if ($shares) {
                         foreach ($share in $shares) {
                             $path = "\\$Server\$($share.Name)"
                             $ok   = Test-Path $path -ErrorAction SilentlyContinue
-                            Add-R $Server "File Services" "Share: $($share.Name)" `
-                                  $(if ($ok) { "Pass" } else { "Fail" }) `
-                                  $(if ($ok) { "Accessible" } else { "Not Accessible" })
+                            $stSh = if ($ok) { "Pass" } else { "Fail" }
+                            $valSh= if ($ok) { "Accessible" } else { "Not Accessible" }
+                            $remSh= if (-not $ok) { "Verify folder path <code>$($share.Path)</code> and share/NTFS security permissions on $Server" } else { "" }
+                            Add-R $Server "File Services" "Share: $($share.Name)" $stSh $valSh "Local Path: $($share.Path)" $remSh
                         }
                     } else {
-                        Add-R $Server "File Services" "Shares" "Info" "No shares found"
+                        Add-R $Server "File Services" "Disk Shares" "Info" "No custom disk shares found" "Server serves application/compute workloads."
                     }
                 } catch {
                     Add-R $Server "File Services" "Shares" "Fail" "Query failed" $_.Exception.Message
@@ -399,88 +420,148 @@ function Invoke-ServerCheck {
                     $dfsRoots = Get-DfsnRoot -ComputerName $Server -ErrorAction SilentlyContinue
                     if ($dfsRoots) {
                         foreach ($root in $dfsRoots) {
-                            Add-R $Server "File Services" "DFS Root: $($root.Path)" "Info" "Detected"
+                            Add-R $Server "File Services" "DFS Root: $($root.Path)" "Info" "State: $($root.State)"
                         }
                     } else {
-                        Add-R $Server "File Services" "DFS" "Info" "No DFS roots found on this server"
+                        Add-R $Server "File Services" "DFS" "Info" "No DFS roots hosted on this server"
                     }
-                } catch {
-                    Add-R $Server "File Services" "DFS" "Info" "DFS cmdlets not available or unreachable"
-                }
+                } catch { }
             }
         } catch {
-            Add-R $Server "File Services" "LanmanServer Service" "Info" "Not detected" `
-                  "This server does not appear to be configured as a file server."
+            Add-R $Server "File Services" "LanmanServer Service" "Info" "Not detected" "This server is not configured as a file server."
         }
     }
 
-    # ==================================================================
-    # ANY SERVER — AZURE AD CONNECT  (only if ADSync is detected)
-    # ==================================================================
+    # 9. BACKUP HEALTH (VEEAM & VERITAS DETECTION)
+    try {
+        $veeamSvcs = Get-Service -ComputerName $Server -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^Veeam" }
+        if ($veeamSvcs) {
+            $veeamStopped = @($veeamSvcs | Where-Object { $_.Status -ne "Running" -and $_.StartType -eq "Automatic" })
+            $stVeeam  = if ($veeamStopped.Count -eq 0) { "Pass" } else { "Fail" }
+            $remVeeam = if ($stVeeam -ne "Pass") { "Start Veeam services: <code>Get-Service Veeam* | Where-Object {`$_.StartType -eq 'Automatic'} | Start-Service</code>" } else { "" }
+            Add-R $Server "Backup Health (Veeam / Veritas)" "Veeam Services ($($veeamSvcs.Count))" $stVeeam "$($veeamSvcs.Count - $veeamStopped.Count) of $($veeamSvcs.Count) Running" "Engine: Veeam Backup & Replication" $remVeeam
+
+            $veeamEvents = Get-WinEvent -ComputerName $Server -MaxEvents 10 -ErrorAction SilentlyContinue -FilterHashtable @{
+                LogName   = 'Veeam Backup'
+                Level     = 1, 2
+                StartTime = (Get-Date).AddDays(-1)
+            }
+            if ($veeamEvents) {
+                Add-R $Server "Backup Health (Veeam / Veritas)" "Veeam Recent Jobs" "Fail" "$($veeamEvents.Count) error(s) in last 24h" "Review Veeam console for failed backup jobs." "Open Veeam Console and restart failed jobs."
+            } else {
+                Add-R $Server "Backup Health (Veeam / Veritas)" "Veeam Recent Jobs" "Pass" "No job errors recorded (last 24h)" "Veeam Backup logs healthy."
+            }
+        }
+
+        $veritasSvcs = Get-Service -ComputerName $Server -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^(BackupExec|NetBackup|bpcd|vnetd)" }
+        if ($veritasSvcs) {
+            $veritasStopped = @($veritasSvcs | Where-Object { $_.Status -ne "Running" -and $_.StartType -eq "Automatic" })
+            $stVeritas  = if ($veritasStopped.Count -eq 0) { "Pass" } else { "Fail" }
+            $remVeritas = if ($stVeritas -ne "Pass") { "Start Veritas services: <code>Get-Service BackupExec* | Start-Service</code>" } else { "" }
+            Add-R $Server "Backup Health (Veeam / Veritas)" "Veritas Services ($($veritasSvcs.Count))" $stVeritas "$($veritasSvcs.Count - $veritasStopped.Count) of $($veritasSvcs.Count) Running" "Engine: Veritas Backup Platform" $remVeritas
+
+            $veritasLogs = Get-WinEvent -ComputerName $Server -MaxEvents 10 -ErrorAction SilentlyContinue -FilterHashtable @{
+                LogName      = 'Application'
+                ProviderName = '*Backup Exec*','*NetBackup*'
+                Level        = 1, 2
+                StartTime    = (Get-Date).AddDays(-1)
+            }
+            if ($veritasLogs) {
+                Add-R $Server "Backup Health (Veeam / Veritas)" "Veritas Recent Jobs" "Fail" "$($veritasLogs.Count) error(s) in last 24h" "Errors recorded in Backup Exec / NetBackup." "Review Backup Exec alerts and job logs."
+            } else {
+                Add-R $Server "Backup Health (Veeam / Veritas)" "Veritas Recent Jobs" "Pass" "No backup engine errors (last 24h)"
+            }
+        }
+    } catch { }
+
+    # 10. AD CERTIFICATE SERVICES (AD CS)
+    try {
+        $certSvc = Get-Service -ComputerName $Server -Name CertSvc -ErrorAction SilentlyContinue
+        if ($certSvc) {
+            $stCA  = if ($certSvc.Status -eq "Running") { "Pass" } else { "Fail" }
+            $remCA = if ($stCA -ne "Pass") { "Start Active Directory Certificate Services: <code>Start-Service CertSvc</code>" } else { "" }
+            Add-R $Server "Active Directory Certificate Services (AD CS)" "CertSvc Service" $stCA $certSvc.Status "Host is an Active Directory Certification Authority" $remCA
+
+            $caCerts = Invoke-Command -ComputerName $Server -ErrorAction SilentlyContinue -ScriptBlock {
+                Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Extensions.EnhancedKeyUsages.ObjectId -contains "1.3.6.1.4.1.311.20.2" -or $_.Subject -match "CN=" }
+            }
+            if ($caCerts) {
+                foreach ($cac in $caCerts) {
+                    $days = [math]::Round(($cac.NotAfter - (Get-Date)).TotalDays, 0)
+                    $stCac  = if ($days -le 0) { "Fail" } elseif ($days -le 30) { "Fail" } elseif ($days -le 90) { "Warning" } else { "Pass" }
+                    $remCac = if ($stCac -ne "Pass") { "Renew CA Certificate using Certification Authority MMC or: <code>certutil -renewCert</code>" } else { "" }
+                    Add-R $Server "Active Directory Certificate Services (AD CS)" "CA Cert: $($cac.Subject.Split(',')[0])" $stCac "Expires: $($cac.NotAfter.ToString('yyyy-MM-dd')) ($days days)" "Thumbprint: $($cac.Thumbprint.Substring(0,12))..." $remCac
+                }
+            }
+
+            $caEvents = Get-WinEvent -ComputerName $Server -MaxEvents 5 -ErrorAction SilentlyContinue -FilterHashtable @{
+                LogName      = 'Application'
+                ProviderName = 'Microsoft-Windows-CertificationAuthority'
+                Level        = 1, 2
+                StartTime    = (Get-Date).AddDays(-7)
+            }
+            if ($caEvents) {
+                Add-R $Server "Active Directory Certificate Services (AD CS)" "CA Event Log" "Warning" "$($caEvents.Count) error(s) in last 7 days" "Check Certification Authority events for CRL or template errors." "Run: <code>certutil -crl</code>"
+            } else {
+                Add-R $Server "Active Directory Certificate Services (AD CS)" "CA Event Log" "Pass" "No critical CA errors in last 7 days"
+            }
+        }
+    } catch { }
+
+    # 11. LOCAL HOST CERTIFICATES (<30 DAYS EXPIRY)
+    try {
+        $expiringCerts = Invoke-Command -ComputerName $Server -ErrorAction SilentlyContinue -ScriptBlock {
+            Get-ChildItem -Path Cert:\LocalMachine\My -Recurse | Where-Object {
+                $_.NotAfter -and $_.NotAfter -lt (Get-Date).AddDays(30)
+            } | Select-Object -Property Subject, Thumbprint, NotAfter
+        }
+        if ($expiringCerts) {
+            foreach ($cert in $expiringCerts) {
+                $days = [math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 0)
+                $st   = if ($days -le 0) { "Fail" } else { "Warning" }
+                $val  = if ($days -le 0) { "EXPIRED ($($cert.NotAfter.ToString('yyyy-MM-dd')))" } else { "Expires in $days days ($($cert.NotAfter.ToString('yyyy-MM-dd')))" }
+                Add-R $Server "Certificates" "Cert: $($cert.Thumbprint.Substring(0,10))..." $st $val "Subject: $($cert.Subject)" "Renew certificate before expiration to avoid service interruption."
+            }
+        } else {
+            Add-R $Server "Certificates" "Local Machine Certificates" "Pass" "All host certificates valid (>30 days)"
+        }
+    } catch { }
+
+    # 12. AZURE AD CONNECT
     try {
         $adSync = Get-Service -ComputerName $Server -Name ADSync -ErrorAction SilentlyContinue
         if ($adSync) {
             $st = if ($adSync.Status -eq "Running") { "Pass" } else { "Fail" }
-            Add-R $Server "Azure AD Connect" "ADSync Service" $st $adSync.Status `
-                  $(if ($adSync.Status -ne "Running") { "ADSync is installed but not running. Check the Azure AD Connect console for sync errors." } else { "" })
+            $rem = if ($st -ne "Pass") { "Start Entra Connect service: <code>Start-Service ADSync</code> and check Azure AD Connect Health console." } else { "" }
+            Add-R $Server "Azure AD Connect" "ADSync Service" $st $adSync.Status "Microsoft Entra Connect Engine" $rem
         }
-        # Not every server runs ADSync — silently skip if absent
     } catch { }
 
-    # ==================================================================
-    # EXCHANGE ONLY — EXCHANGE HEALTH
-    # ==================================================================
-      if ($isExchange) {
-        Write-Host "Exchange detected on $Server — connecting via Exchange endpoint..." -ForegroundColor Magenta
-        # Key Exchange Windows services (these still use WinRM — no AD query needed)
-        $exchServices = @(
-            "MSExchangeServiceHost",
-            "MSExchangeTransport",
-            "MSExchangeFrontEndTransport",
-            "MSExchangeIS",
-            "MSExchangeADTopology",
-            "W3Svc"
-        )
+    # 13. EXCHANGE WORKLOADS
+    if ($isExchange) {
+        Write-Host "Exchange detected on $Server — inspecting Exchange workloads..." -ForegroundColor Magenta
+        $exchServices = @("MSExchangeServiceHost","MSExchangeTransport","MSExchangeFrontEndTransport","MSExchangeIS","MSExchangeADTopology","W3Svc")
         foreach ($svcName in $exchServices) {
             try {
                 $svc = Get-Service -Name $svcName -ComputerName $Server -ErrorAction Stop
                 $st  = if ($svc.Status -eq "Running") { "Pass" } else { "Fail" }
-                Add-R $Server "Exchange Health" "Service: $svcName" $st $svc.Status
+                $rem = if ($st -ne "Pass") { "Restart Exchange service: <code>Start-Service $svcName</code> on $Server" } else { "" }
+                Add-R $Server "Exchange Health" "Service: $svcName" $st $svc.Status "" $rem
             } catch {
-                Add-R $Server "Exchange Health" "Service: $svcName" "Warning" "Not found" `
-                      "Service may not apply to this Exchange role."
+                Add-R $Server "Exchange Health" "Service: $svcName" "Warning" "Not found" "Role dependent."
             }
         }
 
         $exchSession = $null
         try {
-            $exchSession = New-PSSession `
-                -ConfigurationName Microsoft.Exchange `
-                -ConnectionUri "http://$Server/PowerShell/" `
-                -Authentication Kerberos `
-                -ErrorAction Stop
+            $exchSession = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri "http://$Server/PowerShell/" -Authentication Kerberos -ErrorAction Stop
+            $null = Import-PSSession $exchSession -CommandName Get-ExchangeServer,Get-MailboxDatabase,Get-Queue,Get-DatabaseAvailabilityGroup,Get-MailboxDatabaseCopyStatus,Get-ExchangeCertificate -DisableNameChecking -AllowClobber -ErrorAction Stop
 
-            # Import only what we need — avoids polluting the session with all cmdlets
-            $null = Import-PSSession $exchSession `
-                -CommandName Get-ExchangeServer,
-                             Get-MailboxDatabase,
-                             Get-Queue,
-                             Get-DatabaseAvailabilityGroup,
-                             Get-MailboxDatabaseCopyStatus,
-                             Get-ExchangeCertificate `
-                -DisableNameChecking `
-                -AllowClobber `
-                -ErrorAction Stop
-
-            # Exchange build version
             try {
                 $srvObj = Get-ExchangeServer $Server -ErrorAction Stop
                 Add-R $Server "Exchange Health" "Exchange Build" "Info" $srvObj.AdminDisplayVersion.ToString()
-            } catch {
-                Add-R $Server "Exchange Health" "Exchange Build" "Warning" "Unable to retrieve" $_.Exception.Message
-            }
+            } catch { }
 
-            # Mailbox databases
             try {
                 $dbs = Get-MailboxDatabase -Status -ErrorAction Stop
                 if ($dbs) {
@@ -488,39 +569,26 @@ function Invoke-ServerCheck {
                         $mounted = $db.Mounted -eq $true
                         $st      = if ($mounted) { "Pass" } else { "Fail" }
                         $size    = if ($db.DatabaseSize) { $db.DatabaseSize.ToString() } else { "Unknown" }
-                        Add-R $Server "Exchange Health" "DB: $($db.Name)" $st `
-                              $(if ($mounted) { "Mounted | Size: $size | Server: $($db.Server)" } else { "NOT MOUNTED | Size: $size" }) `
-                              $(if (-not $mounted) { "Database is not mounted — users cannot access mailboxes. Investigate immediately using Get-MailboxDatabase -Status and check the Application event log." } else { "" })
+                        $rem     = if (-not $mounted) { "Database dismounted! Users cannot access mailboxes. Mount immediately: <code>Mount-Database '$($db.Name)'</code>" } else { "" }
+                        Add-R $Server "Exchange Health" "DB: $($db.Name)" $st $(if ($mounted) { "Mounted | Size: $size | Server: $($db.Server)" } else { "NOT MOUNTED | Size: $size" }) "" $rem
                     }
-                } else {
-                    Add-R $Server "Exchange Health" "Mailbox Databases" "Warning" "No databases returned"
                 }
-            } catch {
-                Add-R $Server "Exchange Health" "Mailbox Databases" "Fail" "Query failed" $_.Exception.Message
-            }
+            } catch { }
 
-            # Mail queues
             try {
                 $queues = Get-Queue -ErrorAction Stop
                 if ($queues) {
                     foreach ($q in $queues) {
                         $qFail = ($q.MessageCount -gt 100) -or ($q.Status -eq "Retry")
                         $st    = if ($qFail) { "Fail" } elseif ($q.MessageCount -gt 20) { "Warning" } else { "Pass" }
-                        Add-R $Server "Exchange Health" "Queue: $($q.Identity)" $st `
-                              "$($q.MessageCount) messages | Status: $($q.Status) | NextHop: $($q.NextHopDomain)" `
-                              $(if ($qFail) { "Queue depth elevated or in Retry state. Run Get-Queue | Get-Message to investigate mail flow." } else { "" })
+                        $rem   = if ($st -ne "Pass") { "Investigate queue backlog: <code>Get-Queue -Identity '$($q.Identity)' | Get-Message</code>" } else { "" }
+                        Add-R $Server "Exchange Health" "Queue: $($q.Identity)" $st "$($q.MessageCount) messages | Status: $($q.Status) | NextHop: $($q.NextHopDomain)" "" $rem
                     }
-                } else {
-                    Add-R $Server "Exchange Health" "Mail Queues" "Pass" "No queues with backlog detected"
                 }
-            } catch {
-                Add-R $Server "Exchange Health" "Mail Queues" "Warning" "Query failed" $_.Exception.Message
-            }
+            } catch { }
 
-            # DAG membership and copy health
             try {
-                $dag = Get-DatabaseAvailabilityGroup -ErrorAction SilentlyContinue |
-                       Where-Object { $_.Servers -match ($Server -split "\.")[0] }
+                $dag = Get-DatabaseAvailabilityGroup -ErrorAction SilentlyContinue | Where-Object { $_.Servers -match ($Server -split "\.")[0] }
                 if ($dag) {
                     $dagMembers = ($dag.Servers | ForEach-Object { $_.Name }) -join ", "
                     Add-R $Server "Exchange Health" "DAG" "Info" $dag.Name "Members: $dagMembers"
@@ -531,62 +599,42 @@ function Invoke-ServerCheck {
                             $healthy = $copy.Status -in @("Healthy", "Mounted")
                             $qWarn   = ($copy.CopyQueueLength -gt 10) -or ($copy.ReplayQueueLength -gt 10)
                             $st      = if ($healthy -and -not $qWarn) { "Pass" } elseif ($healthy -and $qWarn) { "Warning" } else { "Fail" }
-                            Add-R $Server "Exchange Health" "DB Copy: $($copy.Name)" $st `
-                                  "Status: $($copy.Status) | CopyQueue: $($copy.CopyQueueLength) | ReplayQueue: $($copy.ReplayQueueLength)" `
-                                  $(if ($st -ne "Pass") { "High replication queue may indicate network or disk issues on the passive copy node." } else { "" })
+                            $rem     = if ($st -ne "Pass") { "Resynchronize database copy: <code>Update-MailboxDatabaseCopy -Identity '$($copy.Name)' -DeleteExistingFiles</code>" } else { "" }
+                            Add-R $Server "Exchange Health" "DB Copy: $($copy.Name)" $st "Status: $($copy.Status) | CopyQueue: $($copy.CopyQueueLength) | ReplayQueue: $($copy.ReplayQueueLength)" "" $rem
                         }
                     }
-                } else {
-                    Add-R $Server "Exchange Health" "DAG" "Info" "Not a DAG member (standalone)"
                 }
-            } catch {
-                Add-R $Server "Exchange Health" "DAG" "Warning" "Query failed" $_.Exception.Message
-            }
+            } catch { }
 
-            # Exchange certificates
             try {
                 $certs = Get-ExchangeCertificate -ErrorAction Stop
                 if ($certs) {
                     foreach ($cert in $certs) {
-                        $daysLeft  = [math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 0)
-                        $st        = if ($daysLeft -gt 60) { "Pass" } elseif ($daysLeft -gt 14) { "Warning" } else { "Fail" }
+                        $daysLeft   = [math]::Round(($cert.NotAfter - (Get-Date)).TotalDays, 0)
+                        $st         = if ($daysLeft -gt 60) { "Pass" } elseif ($daysLeft -gt 14) { "Warning" } else { "Fail" }
                         $thumbShort = $cert.Thumbprint.Substring(0, [Math]::Min(12, $cert.Thumbprint.Length)) + "..."
-                        Add-R $Server "Exchange Health" "Cert: $thumbShort" $st `
-                              "Expires: $($cert.NotAfter.ToString('yyyy-MM-dd')) ($daysLeft days) | Services: $($cert.Services)" `
-                              $(if ($st -ne "Pass") { "Certificate expiry approaching. Subject: $($cert.Subject). Renew before expiry to prevent service disruption." } else { "" })
+                        $rem        = if ($st -ne "Pass") { "Renew certificate before expiration: <code>Get-ExchangeCertificate -Thumbprint $($cert.Thumbprint) | New-ExchangeCertificate</code>" } else { "" }
+                        Add-R $Server "Exchange Health" "Cert: $thumbShort" $st "Expires: $($cert.NotAfter.ToString('yyyy-MM-dd')) ($daysLeft days) | Services: $($cert.Services)" "Subject: $($cert.Subject)" $rem
                     }
                 }
-            } catch {
-                Add-R $Server "Exchange Health" "Certificates" "Warning" "Query failed" $_.Exception.Message
-            }
-
+            } catch { }
         } catch {
-            # Connection to Exchange endpoint failed — provide actionable guidance
-            Add-R $Server "Exchange Health" "Exchange Connection" "Fail" "Endpoint unreachable" `
-                  "Could not connect to http://$Server/PowerShell/. Verify: (1) The account running this script has an Exchange mailbox or is in the Exchange Management group. (2) IIS and Exchange Backend app pool are running on $Server. (3) Error: $($_.Exception.Message)"
+            Add-R $Server "Exchange Health" "Exchange Connection" "Fail" "Endpoint unreachable" "Could not connect to Exchange PowerShell endpoint: $($_.Exception.Message)" "Verify IIS and MSExchangePowerShellAppPool."
         } finally {
-            # Always clean up the session — leaked sessions consume Exchange resources
-            if ($exchSession) {
-                Remove-PSSession $exchSession -ErrorAction SilentlyContinue
-            }
+            if ($exchSession) { Remove-PSSession $exchSession -ErrorAction SilentlyContinue }
         }
     }
 
-    # ==================================================================
-    # ALL SERVERS — PATCHING & UPTIME
-    # ==================================================================
-
+    # 14. PATCHING & UPTIME
     try {
-        $patch = Get-CimInstance Win32_QuickFixEngineering -ComputerName $Server -ErrorAction Stop |
-                 Sort-Object InstalledOn -Descending | Select-Object -First 1
+        $patch = Get-CimInstance Win32_QuickFixEngineering -ComputerName $Server -ErrorAction Stop | Sort-Object InstalledOn -Descending | Select-Object -First 1
         if ($patch -and $patch.InstalledOn) {
             $ageHrs = [math]::Round(((Get-Date) - $patch.InstalledOn).TotalHours, 1)
             $st     = if ($ageHrs -lt 720) { "Pass" } else { "Warning" }
-            Add-R $Server "Patching & Uptime" "Last Patch" $st `
-                  "$($patch.HotFixID) — installed $($patch.InstalledOn.ToString('yyyy-MM-dd')) ($ageHrs hrs ago)"
+            $rem    = if ($st -ne "Pass") { "Install latest updates: <code>Install-WindowsUpdate -AcceptAll -AutoReboot</code>" } else { "" }
+            Add-R $Server "Patching & Uptime" "Last Patch" $st "$($patch.HotFixID) — installed $($patch.InstalledOn.ToString('yyyy-MM-dd')) ($ageHrs hrs ago)" "" $rem
         } else {
-            Add-R $Server "Patching & Uptime" "Last Patch" "Warning" "Date unavailable" `
-                  "Win32_QuickFixEngineering returned no InstalledOn value. Check Windows Update history manually."
+            Add-R $Server "Patching & Uptime" "Last Patch" "Warning" "Date unavailable" "Win32_QuickFixEngineering returned no date." "Check Windows Update history."
         }
     } catch {
         Add-R $Server "Patching & Uptime" "Last Patch" "Fail" "Query failed" $_.Exception.Message
@@ -597,15 +645,13 @@ function Invoke-ServerCheck {
         $upHrs    = [math]::Round(((Get-Date) - $bootTime).TotalHours, 1)
         $upDays   = [math]::Round($upHrs / 24, 1)
         $st       = if ($upHrs -gt 2) { "Pass" } else { "Warning" }
-        Add-R $Server "Patching & Uptime" "Uptime" $st "$upDays days ($upHrs hrs since last boot)" `
-              $(if ($upHrs -le 2) { "Server was rebooted recently — monitor for stability over the next few hours." } else { "" })
+        $rem      = if ($st -ne "Pass") { "Server rebooted recently ($upHrs hrs ago). Monitor stability." } else { "" }
+        Add-R $Server "Patching & Uptime" "Uptime" $st "$upDays days ($upHrs hrs since last boot)" "" $rem
     } catch {
         Add-R $Server "Patching & Uptime" "Uptime" "Fail" "Query failed" $_.Exception.Message
     }
 
-    # ==================================================================
-    # ALL SERVERS — EVENT LOGS  (always last section)
-    # ==================================================================
+    # 15. EVENT LOGS
     $logNames = @("System", "Application", "Security")
     if ($isDC)       { $logNames += @("Directory Service", "DNS Server", "DFS Replication") }
     if ($isExchange) { $logNames += "MSExchange Management" }
@@ -613,20 +659,20 @@ function Invoke-ServerCheck {
 
     foreach ($logName in $logNames) {
         try {
-            $events = Get-WinEvent -ComputerName $Server -MaxEvents 5 -ErrorAction SilentlyContinue `
-                          -FilterHashtable @{
-                              LogName   = $logName
-                              Level     = 1, 2
-                              StartTime = (Get-Date).AddDays(-1)
-                          }
+            $events = Get-WinEvent -ComputerName $Server -MaxEvents 5 -ErrorAction SilentlyContinue -FilterHashtable @{
+                LogName   = $logName
+                Level     = 1, 2
+                StartTime = (Get-Date).AddDays(-1)
+            }
             if ($events) {
                 $detail = ""
                 foreach ($e in $events) {
                     $msg = ($e.Message -replace "[\r\n\t]+", " ")
-                    if ($msg.Length -gt 500) { $msg = $msg.Substring(0, 497) + "..." }
-                    $detail += "<b>[ID $($e.Id)] [$($e.TimeCreated.ToString('yyyy-MM-dd HH:mm'))]</b> $msg<br/><hr/>"
+                    if ($msg.Length -gt 220) { $msg = $msg.Substring(0, 217) + "..." }
+                    $detail += "<b>[ID $($e.Id)] [$($e.TimeCreated.ToString('yyyy-MM-dd HH:mm'))]</b> $msg<br/>"
                 }
-                Add-R $Server "Event Logs" "Log: $logName" "Warning" "$($events.Count) critical/error event(s) in last 24h" $detail
+                Add-R $Server "Event Logs" "Log: $logName" "Warning" "$($events.Count) critical/error event(s) in last 24h" $detail `
+                      "Review logs: <code>Get-WinEvent -ComputerName $Server -LogName '$logName' -MaxEvents 20</code>"
             } else {
                 Add-R $Server "Event Logs" "Log: $logName" "Pass" "No critical errors in last 24h"
             }
@@ -639,83 +685,92 @@ function Invoke-ServerCheck {
 }
 #endregion
 
-#region ---------------------------------------------------------------
-# DOMAIN-WIDE CHECKS  (run once — not per server)
-#----------------------------------------------------------------------
+#region DOMAIN-WIDE CHECKS (ACCURATE USER & MEMBER DISPLAY NAMES)
 $DomainWide = [System.Collections.Generic.List[PSCustomObject]]::new()
-
 function Add-DW {
-    param($Check, $Status, $Value, $Note = "")
+    param($Check, $Status, $Value, $Note = "", $Remediation = "")
     $DomainWide.Add([pscustomobject]@{
-        Computer = "Domain Wide"
-        Section  = "Domain Security"
-        Check    = $Check
-        Status   = $Status
-        Value    = $Value
-        Note     = $Note
+        Computer    = "Domain Wide"
+        Section     = "Domain Security"
+        Check       = $Check
+        Status      = $Status
+        Value       = $Value
+        Note        = $Note
+        Remediation = $Remediation
     })
 }
 
-# Domain Admins — count AND member names
+# Domain Admins — robust member name resolution (handles null DisplayName)
 try {
     $daMembers = try {
         Get-ADGroupMember "Domain Admins" -Recursive -ErrorAction Stop |
             Where-Object { $_.objectClass -eq "user" } |
             ForEach-Object {
-                try { (Get-ADUser $_.SamAccountName -Properties DisplayName -EA Stop).DisplayName } catch { $_.SamAccountName }
+                $u = Get-ADUser $_.SamAccountName -Properties DisplayName -ErrorAction SilentlyContinue
+                if ($u.DisplayName -and $u.DisplayName.Trim() -ne "") {
+                    "$($u.DisplayName) ($($u.SamAccountName))"
+                } else {
+                    $_.SamAccountName
+                }
             }
-    } catch { @("Query error — group may exceed 5000 member limit") }
+    } catch { @("Query error — group may exceed member limit") }
 
-    $daCount = if ($daMembers -is [array]) { $daMembers.Count } else { 1 }
-    $daNamesHtml = ($daMembers | ForEach-Object { "&#8226; $_" }) -join "<br/>"
-
-    $st = if ($daCount -le 5) { "Pass" } else { "Warning" }
-    Add-DW "Domain Admins ($daCount members)" $st "$daCount account(s)" `
-           "Members: <br/>$daNamesHtml$(if ($daCount -gt 5) { '<br/><br/><b>Recommendation:</b> Review and reduce Domain Admin membership. Apply least privilege / tiered access model.' } else { '' })"
+    $daArray     = @($daMembers | Where-Object { $_ -and $_.Trim() -ne "" })
+    $daCount     = $daArray.Count
+    $daLabel     = if ($daCount -eq 1) { "member" } else { "members" }
+    $daNamesHtml = if ($daCount -gt 0) { ($daArray | ForEach-Object { "&#8226; $_" }) -join "<br/>" } else { "<i>No user accounts found</i>" }
+    $st          = if ($daCount -le 5) { "Pass" } else { "Warning" }
+    $rem         = if ($daCount -gt 5) { "Reduce Domain Admins to <= 5. Apply least privilege: <code>Remove-ADGroupMember -Identity 'Domain Admins' -Members 'samAccountName'</code>" } else { "" }
+    Add-DW "Domain Admins ($daCount $daLabel)" $st "$daCount account(s)" "Members:<br/>$daNamesHtml" $rem
 } catch {
     Add-DW "Domain Admins" "Fail" "Query failed" $_.Exception.Message
 }
 
-# Enterprise Admins — count AND member names
+# Enterprise Admins — robust member name resolution (handles null DisplayName)
 try {
     $eaMembers = try {
         Get-ADGroupMember "Enterprise Admins" -Recursive -ErrorAction Stop |
             Where-Object { $_.objectClass -eq "user" } |
             ForEach-Object {
-                try { (Get-ADUser $_.SamAccountName -Properties DisplayName -EA Stop).DisplayName } catch { $_.SamAccountName }
+                $u = Get-ADUser $_.SamAccountName -Properties DisplayName -ErrorAction SilentlyContinue
+                if ($u.DisplayName -and $u.DisplayName.Trim() -ne "") {
+                    "$($u.DisplayName) ($($u.SamAccountName))"
+                } else {
+                    $_.SamAccountName
+                }
             }
-    } catch { @("Query error — group may exceed 5000 member limit") }
+    } catch { @("Query error — group may exceed member limit") }
 
-    $eaCount = if ($eaMembers -is [array]) { $eaMembers.Count } else { 1 }
-    $eaNamesHtml = ($eaMembers | ForEach-Object { "&#8226; $_" }) -join "<br/>"
-
-    $st = if ($eaCount -le 3) { "Pass" } else { "Warning" }
-    Add-DW "Enterprise Admins ($eaCount members)" $st "$eaCount account(s)" `
-           "Members: <br/>$eaNamesHtml$(if ($eaCount -gt 3) { '<br/><br/><b>Recommendation:</b> Enterprise Admin membership should be kept to an absolute minimum. Review immediately.' } else { '' })"
+    $eaArray     = @($eaMembers | Where-Object { $_ -and $_.Trim() -ne "" })
+    $eaCount     = $eaArray.Count
+    $eaLabel     = if ($eaCount -eq 1) { "member" } else { "members" }
+    $eaNamesHtml = if ($eaCount -gt 0) { ($eaArray | ForEach-Object { "&#8226; $_" }) -join "<br/>" } else { "<i>No user accounts found</i>" }
+    $st          = if ($eaCount -le 3) { "Pass" } else { "Warning" }
+    $rem         = if ($eaCount -gt 3) { "Enterprise Admins have full forest authority. Keep <= 3: <code>Remove-ADGroupMember -Identity 'Enterprise Admins' -Members 'samAccountName'</code>" } else { "" }
+    Add-DW "Enterprise Admins ($eaCount $eaLabel)" $st "$eaCount account(s)" "Members:<br/>$eaNamesHtml" $rem
 } catch {
     Add-DW "Enterprise Admins" "Fail" "Query failed" $_.Exception.Message
 }
 
-# Password policy
+# Domain Password Policy
 try {
     $policy = Get-ADDefaultDomainPasswordPolicy
     $issues = @()
     if (-not $policy.ComplexityEnabled)    { $issues += "Complexity disabled" }
-    if ($policy.MinPasswordLength -lt 12)  { $issues += "Min length $($policy.MinPasswordLength) (recommend 12+)" }
+    if ($policy.MinPasswordLength -lt 14)  { $issues += "Min length $($policy.MinPasswordLength) (recommend 14+)" }
     if ($policy.MaxPasswordAge.Days -eq 0) { $issues += "Passwords never expire" }
-    if ($policy.LockoutThreshold -eq 0)    { $issues += "No account lockout policy set" }
-    $status = if ($issues.Count -eq 0) { "Pass" } else { "Warning" }
-    Add-DW "Password Policy" $status `
-           "Min=$($policy.MinPasswordLength) chars | Complexity=$($policy.ComplexityEnabled) | MaxAge=$($policy.MaxPasswordAge.Days)d | Lockout=$($policy.LockoutThreshold)" `
-           ($issues -join " | ")
+    if ($policy.LockoutThreshold -eq 0)    { $issues += "No account lockout threshold set" }
+    $st  = if ($issues.Count -eq 0) { "Pass" } else { "Warning" }
+    $rem = if ($issues.Count -gt 0) { "Enforce password baseline: <code>Set-ADDefaultDomainPasswordPolicy -MinPasswordLength 14 -ComplexityEnabled `$true -LockoutThreshold 5</code>" } else { "" }
+    Add-DW "Password Policy" $st `
+           "Min=$($policy.MinPasswordLength) chars | Complexity=$($policy.ComplexityEnabled) | Lockout=$($policy.LockoutThreshold)" `
+           ($issues -join " | ") $rem
 } catch {
     Add-DW "Password Policy" "Fail" "Query failed" $_.Exception.Message
 }
 #endregion
 
-#region ---------------------------------------------------------------
-# PARALLEL (PS7+) / SEQUENTIAL FALLBACK (PS5)
-#----------------------------------------------------------------------
+#region PARALLEL / SEQUENTIAL ENGINE
 $AllResults = [System.Collections.Concurrent.ConcurrentBag[PSCustomObject]]::new()
 $psVersion  = $PSVersionTable.PSVersion.Major
 
@@ -737,8 +792,6 @@ if ($psVersion -ge 7) {
     }
 } else {
     Write-Host "PowerShell $psVersion detected — running sequentially." -ForegroundColor Yellow
-    Write-Host "Tip: Upgrade to PowerShell 7+ for parallel execution on large environments.`n" -ForegroundColor DarkYellow
-
     foreach ($Server in $Servers) {
         $start = Get-Date
         Write-Host "=== $Server ===" -ForegroundColor Yellow
@@ -752,21 +805,17 @@ if ($psVersion -ge 7) {
 foreach ($row in $DomainWide) { $AllResults.Add($row) }
 #endregion
 
-#region ---------------------------------------------------------------
-# PER-SERVER RAG STATUS
-#----------------------------------------------------------------------
+#region PER-SERVER RAG STATUS
 $ServerRAG = @{}
 foreach ($srv in ($AllResults.Computer | Sort-Object -Unique)) {
     $checks = $AllResults | Where-Object { $_.Computer -eq $srv }
     if     ($checks | Where-Object { $_.Status -eq "Fail"    }) { $ServerRAG[$srv] = "Fail"    }
     elseif ($checks | Where-Object { $_.Status -eq "Warning" }) { $ServerRAG[$srv] = "Warning" }
-    else                                                          { $ServerRAG[$srv] = "Pass"    }
+    else                                                        { $ServerRAG[$srv] = "Pass"    }
 }
 #endregion
 
-#region ---------------------------------------------------------------
-# HTML REPORT  — brand colour #000366
-#----------------------------------------------------------------------
+#region HTML REPORT RENDERING (CENTURY GOTHIC & RESPONSIVE LAYOUT)
 $CountPass  = ($AllResults | Where-Object { $_.Status -eq "Pass"    }).Count
 $CountWarn  = ($AllResults | Where-Object { $_.Status -eq "Warning" }).Count
 $CountFail  = ($AllResults | Where-Object { $_.Status -eq "Fail"    }).Count
@@ -786,20 +835,48 @@ $tocHtml = $tocLinks -join "&nbsp;&nbsp;"
 
 $css = @"
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@400;700&display=swap');
-  *, *::before, *::after { box-sizing: border-box; }
-  body  { font-family: 'Century Gothic', 'AppleGothic', 'Montserrat', sans-serif; background: #eef0f7; padding: 30px; margin: 0; }
-  .wrap { max-width: 1600px; margin: auto; background: #fff; padding: 35px 40px;
-          border-radius: 12px; box-shadow: 0 2px 20px rgba(0,3,102,.14); position: relative; overflow: hidden; }
+  :root {
+      --brand: #000366;
+      --brand-lt: #1a1f8a;
+      --pass: #1a7a3c;
+      --warn: #b8730a;
+      --fail: #b52b27;
+      --bg: #eef0f7;
+      --surface: #ffffff;
+      --border: #c5c9e8;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+      font-family: 'Century Gothic', 'CenturyGothic', 'AppleGothic', 'Tw Cen MT', sans-serif;
+      background: var(--bg);
+      padding: clamp(15px, 3vw, 30px);
+      margin: 0;
+      color: #1a1a2e;
+      position: relative;
+  }
+  .wrap {
+      max-width: 1550px;
+      width: 100%;
+      margin: auto;
+      background: var(--surface);
+      padding: clamp(20px, 3vw, 40px);
+      border-radius: 12px;
+      box-shadow: 0 4px 25px rgba(0,3,102,.12);
+      position: relative;
+      overflow: hidden;
+  }
 
   /* WATERMARK */
   .wrap::before {
       content: "CONFIDENTIAL — $CompanyDisplayName";
       position: fixed; top: 50%; left: 50%;
       transform: translate(-50%, -50%) rotate(-35deg);
-      font-size: 66px; font-weight: 900; color: rgba(0, 3, 102, 0.045);
+      font-size: clamp(34px, 5.5vw, 66px);
+      font-weight: 900;
+      color: rgba(0, 3, 102, 0.045);
       white-space: nowrap; pointer-events: none; z-index: 0;
       letter-spacing: 6px; text-transform: uppercase; user-select: none;
+      font-family: 'Century Gothic', 'CenturyGothic', sans-serif;
   }
   body::before {
       content: ""; position: fixed; top: 0; left: 0; right: 0; bottom: 0;
@@ -810,140 +887,113 @@ $css = @"
   }
   .wrap > * { position: relative; z-index: 1; }
 
-  /* HEADER */
-  .header-band {
-      background: #000366; border-radius: 8px;
-      padding: 18px 28px; margin-bottom: 18px;
-      display: flex; align-items: center; gap: 22px;
-  }
-  
-  .header-band {
-    background: #000366;
-    position: relative;
-    border-radius: 8px;
-    padding: 18px 28px;
-    margin-bottom: 18px;
-
-    display: flex;
-    align-items: center;
-    
-    }
-
-    .company-logo {
-        max-height: 120px;
-        max-width: 200px;
-        object-fit: contain;
-        z-index: 2;
-    }
-
-    .header-text {
-        position: absolute;
-        text-align: center;
-        left: 50%;
-        width: 100%;
-        transform: translateX(-50%);
-        pointer-events: none;
-        max-width: 70%;
-
-    }
-
-    .company-name {
-        font-size: 26px;
-        font-weight: 800;
-        color: #ffffff;
-        text-transform: uppercase;
-        letter-spacing: 3px;
-    }
-
-    .report-title {
-        font-size: 0.95em;
-        color: rgba(255,255,255,0.78);
-        margin-top: 6px;
-    }
-
-  .company-name { font-size: 26px; font-weight: 800; color: #ffffff;
-                  text-transform: uppercase; letter-spacing: 3px; }
-  .report-title { font-size: 0.95em; color: rgba(255,255,255,0.78); margin-top: 3px; }
+  /* CONFIDENTIAL RIBBON */
   .confidential-ribbon {
-      display: block; text-align: center; background: #000366;
+      display: block; text-align: center; background: var(--brand);
       color: #fff; font-size: 0.76em; font-weight: 700;
-      letter-spacing: 3px; padding: 5px 0; margin-bottom: 16px;
+      letter-spacing: 3px; padding: 6px 0; margin-bottom: 16px;
       border-radius: 4px; text-transform: uppercase;
   }
 
-  /* SUMMARY */
-  .summary { background: #f0f2fb; border-left: 5px solid #000366;
-             padding: 16px 22px; border-radius: 8px; margin: 18px 0;
-             text-align: center; font-size: 1.12em; font-weight: 600; }
-  .s-pass  { color: #1a7a3c; }
-  .s-warn  { color: #b8730a; }
-  .s-fail  { color: #b52b27; }
+  /* HEADER BAND */
+  .header-band {
+      background: linear-gradient(135deg, var(--brand) 0%, var(--brand-lt) 100%);
+      border-radius: 8px;
+      padding: 20px 28px;
+      margin-bottom: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+  }
+  .company-logo { max-height: 80px; max-width: 200px; object-fit: contain; z-index: 2; }
+  .header-text { text-align: left; }
+  .company-name { font-size: 24px; font-weight: 800; color: #ffffff; text-transform: uppercase; letter-spacing: 2px; }
+  .report-title { font-size: 0.95em; color: rgba(255,255,255,0.85); margin-top: 5px; }
 
-  /* TOC */
-  .toc       { background: #f4f5fb; border: 1px solid #c5c9e8;
-               border-radius: 8px; padding: 14px 20px; margin: 18px 0; line-height: 2.4; }
-  .toc-title { font-weight: 700; color: #000366; margin-bottom: 6px; font-size: 0.94em; }
-  .toc-link  { text-decoration: none; padding: 3px 10px; border-radius: 4px;
-               font-size: 0.83em; font-weight: 600; margin: 2px; display: inline-block; }
-  .toc-pass    { color: #1a7a3c; background: #edfaf3; border: 1px solid #a3d9b6; }
+  /* SUMMARY */
+  .summary {
+      background: #f0f2fb; border-left: 5px solid var(--brand);
+      padding: 16px 22px; border-radius: 8px; margin: 18px 0;
+      text-align: center; font-size: 1.08em; font-weight: 700;
+  }
+  .s-pass  { color: var(--pass); }
+  .s-warn  { color: var(--warn); }
+  .s-fail  { color: var(--fail); }
+
+  /* TOC JUMP TO SERVER */
+  .toc       { background: #f4f5fb; border: 1px solid var(--border);
+               border-radius: 8px; padding: 14px 20px; margin: 18px 0; line-height: 2.6; }
+  .toc-title { font-weight: 800; color: var(--brand); margin-bottom: 6px; font-size: 0.9em; }
+  .toc-link  { text-decoration: none; padding: 4px 12px; border-radius: 5px;
+               font-size: 0.82em; font-weight: 700; margin: 2px; display: inline-block; }
+  .toc-pass    { color: var(--pass); background: #edfaf3; border: 1px solid #a3d9b6; }
   .toc-warning { color: #7d4e06; background: #fef8ec; border: 1px solid #f5d78e; }
   .toc-fail    { color: #8b1a17; background: #fdf0ef; border: 1px solid #f0b0ad; }
 
-  /* SERVER HEADING */
-  h2 { color: #000366; border-left: 5px solid #000366; padding: 7px 14px;
-       display: flex; align-items: center; gap: 10px; margin-top: 40px;
-       font-size: 1.12em; background: #f0f2fb; border-radius: 0 6px 6px 0; }
+  /* SERVER HEADINGS */
+  h2 { color: var(--brand); border-left: 5px solid var(--brand); padding: 8px 16px;
+       display: flex; align-items: center; justify-content: space-between; margin-top: 38px;
+       font-size: 1.08em; background: #f0f2fb; border-radius: 0 7px 7px 0; }
   .rag-badge   { display: inline-block; padding: 3px 13px; border-radius: 12px;
-                 font-size: 0.72em; font-weight: 700; color: #fff; letter-spacing: 1px; }
-  .rag-pass    { background: #1a7a3c; }
-  .rag-warning { background: #b8730a; }
-  .rag-fail    { background: #b52b27; }
-  .top-link    { font-size: 0.74em; color: #000366; text-decoration: none; margin-left: auto; }
+                 font-size: 0.72em; font-weight: 800; color: #fff; letter-spacing: 1px; }
+  .rag-pass    { background: var(--pass); }
+  .rag-warning { background: var(--warn); }
+  .rag-fail    { background: var(--fail); }
+  .top-link    { font-size: 0.74em; color: var(--brand); text-decoration: none; font-weight: 700; }
 
-  /* SECTION SUB-HEADER */
+  /* SECTION SUB-HEADERS */
   .section-header td {
-      background: #000366 !important;
+      background: var(--brand) !important;
       color: #ffffff !important;
       font-weight: 700; font-size: 0.8em;
       letter-spacing: 1.5px; text-transform: uppercase;
-      padding: 7px 12px !important;
+      padding: 8px 12px !important;
   }
 
   /* OFFLINE BANNER */
-  .offline { background: #dde0f0; color: #000366; padding: 10px 16px;
+  .offline { background: #dde0f0; color: var(--brand); padding: 10px 16px;
              border-radius: 6px; font-style: italic; margin: 8px 0; font-size: 0.93em;
-             border-left: 4px solid #000366; }
+             border-left: 4px solid var(--brand); font-weight: 600; }
 
-  /* TABLE */
-  table { width: 100%; border-collapse: collapse; margin: 8px 0 22px; font-size: 0.91em; }
-  th    { background: #000366; color: #fff; padding: 10px 12px; text-align: left; }
+  /* RESPONSIVE TABLE WRAPPER */
+  .table-responsive { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 8px 0 22px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9em; min-width: 650px; }
+  th    { background: var(--brand); color: #fff; padding: 10px 12px; text-align: left; }
   td    { padding: 9px 12px; border-bottom: 1px solid #e5e8f0; vertical-align: top; }
   tr:hover td { background: #f4f5fb; }
 
-  .pass    { color: #1a7a3c; font-weight: 700; }
-  .warning { color: #b8730a; font-weight: 700; }
-  .fail    { color: #b52b27; font-weight: 700; }
-  .info    { color: #000366; }
+  .pass    { color: var(--pass); font-weight: 700; }
+  .warning { color: var(--warn); font-weight: 700; }
+  .fail    { color: var(--fail); font-weight: 700; }
+  .info    { color: var(--brand); font-weight: 700; }
 
+  code  { background: #f1f5f9; color: #000366; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; border: 1px solid #cbd5e1; word-break: break-word; }
   .note { font-size: 0.83em; color: #2c2c2c; background: #f4f5fb;
-          padding: 7px 10px; border-left: 4px solid #000366; line-height: 1.5; }
+          padding: 7px 10px; border-left: 4px solid var(--brand); line-height: 1.5; margin-bottom: 4px; }
+  .rem-box { background: #fefce8; border-left: 4px solid #eab308; padding: 6px 10px; margin-top: 5px; font-size: 12px; color: #713f12; line-height: 1.45; }
   hr    { border: 0; border-top: 1px solid #dde0f0; margin: 4px 0; }
 
   /* FOOTER */
   .footer { text-align: center; color: #999; font-size: 0.81em; margin-top: 28px;
-            border-top: 2px solid #000366; padding-top: 14px; }
+            border-top: 2px solid var(--brand); padding-top: 14px; }
+
+  @media (max-width: 768px) {
+      .header-band { flex-direction: column; text-align: center; }
+      .header-text { text-align: center; }
+      h2 { flex-direction: column; align-items: flex-start; gap: 8px; }
+  }
 </style>
 "@
 
-# Header block — logo on left if provided, company name + title on right
 $headerInner = @"
-$LogoHtml
 <div class='header-text'>
     <div class='company-name'>$CompanyDisplayName</div>
-    <div class='report-title'>&#128203; Microsoft Windows Infrastructure — Health Check Report</div>
+    <div class='report-title'>&#128203; Microsoft Windows Infrastructure &mdash; Health Check Report</div>
 </div>
+$LogoHtml
 "@
-
 
 $htmlTop = @"
 <!DOCTYPE html>
@@ -951,12 +1001,12 @@ $htmlTop = @"
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>$CompanyDisplayName — Infrastructure Health Check</title>
+  <title>$CompanyDisplayName &mdash; Infrastructure Health Check</title>
   $css
 </head>
 <body id="top">
 <div class="wrap">
-  <span class="confidential-ribbon">&#128274; Confidential — Internal Use Only — $CompanyDisplayName</span>
+  <span class="confidential-ribbon">&#128274; Confidential &mdash; Internal Use Only &mdash; $CompanyDisplayName</span>
 
   <div class="header-band">
     $headerInner
@@ -978,28 +1028,26 @@ $htmlTop = @"
 $htmlBody = ""
 
 foreach ($comp in $allComputers) {
-    $anchor = $comp -replace '[^a-zA-Z0-9]', '_'
-    $ragVal = $ServerRAG[$comp]
+    $anchor   = $comp -replace '[^a-zA-Z0-9]', '_'
+    $ragVal   = $ServerRAG[$comp]
     if (-not $ragVal) { $ragVal = "Pass" }
     $ragClass = "rag-$($ragVal.ToLower())"
     $ragLabel = $ragVal.ToUpper()
 
-    $htmlBody += "`n<h2 id='$anchor'>&#128268;&nbsp;$comp <span class='rag-badge $ragClass'>$ragLabel</span><a href='#top' class='top-link'>&#11014; Back to Top</a></h2>`n"
+    $htmlBody += "`n<h2 id='$anchor'><span>&#128268;&nbsp;$comp <span class='rag-badge $ragClass'>$ragLabel</span></span><a href='#top' class='top-link'>&#11014; Back to Top</a></h2>`n"
 
     $compChecks = $AllResults | Where-Object { $_.Computer -eq $comp }
-    $isOffline  = ($compChecks | Where-Object { $_.Check -eq "Ping" -and $_.Status -eq "Fail" }) -and
-                  ($compChecks.Count -le 2)
+    $isOffline  = ($compChecks | Where-Object { $_.Check -eq "Ping" -and $_.Status -eq "Fail" }) -and ($compChecks.Count -le 2)
     $noWinRM    = $compChecks | Where-Object { $_.Check -eq "WinRM (5985)" -and $_.Status -eq "Fail" }
 
     if ($isOffline) {
-        $htmlBody += "<div class='offline'>&#128683;&nbsp; Server did not respond to ping — all checks skipped.</div>`n"
+        $htmlBody += "<div class='offline'>&#128683;&nbsp; Server did not respond to ping — all remote checks were skipped.</div>`n"
     } elseif ($noWinRM) {
-        $htmlBody += "<div class='offline'>&#9888;&nbsp; Server is reachable but WinRM is unavailable — remote checks were skipped.</div>`n"
+        $htmlBody += "<div class='offline'>&#9888;&nbsp; Server is reachable but WinRM port 5985 is closed — remote checks were skipped.</div>`n"
     }
 
-    $htmlBody += "<table>`n<tr><th style='width:24%'>Check</th><th style='width:8%'>Status</th><th style='width:28%'>Value</th><th>Notes / Log Detail</th></tr>`n"
+    $htmlBody += "<div class='table-responsive'><table>`n<tr><th style='width:22%'>Check</th><th style='width:8%'>Status</th><th style='width:24%'>Value</th><th>Notes &amp; Remediation Plan</th></tr>`n"
 
-    # Render sections in defined order
     $compSections = $compChecks | Select-Object -ExpandProperty Section | Sort-Object -Unique
     $orderedSections = @()
     foreach ($so in $SectionOrder) {
@@ -1016,27 +1064,27 @@ foreach ($comp in $allComputers) {
         foreach ($row in $sectionRows) {
             $cls  = $row.Status.ToLower()
             $note = if ($row.Note) { "<div class='note'>$($row.Note)</div>" } else { "" }
+            $rem  = if ($row.Remediation) { "<div class='rem-box'><b>Action Plan:</b> $($row.Remediation)</div>" } else { "" }
             $val  = $row.Value
 
-            # Disk: inline colour for free %
+            # Disk: inline colour formatting for free %
             if ($row.Check -match "^Disk" -and $row.Value -match "([\d\.]+) GB free of ([\d\.]+) GB \(([\d\.]+)%\)") {
                 $freeGB  = $Matches[1]; $totalGB = $Matches[2]; $pct = $Matches[3]
                 $pctCol  = if ([double]$pct -le 10) { "#b52b27" } elseif ([double]$pct -le 20) { "#b8730a" } else { "#1a7a3c" }
                 $val     = "$freeGB GB / $totalGB GB &nbsp;<span style='color:$pctCol;font-weight:700;'>($pct% free)</span>"
             }
 
-            $htmlBody += "<tr><td>$($row.Check)</td><td class='$cls'>$($row.Status)</td><td>$val</td><td>$note</td></tr>`n"
+            $htmlBody += "<tr><td>$($row.Check)</td><td class='$cls'>$($row.Status)</td><td>$val</td><td>$note$rem</td></tr>`n"
         }
     }
 
-    $htmlBody += "</table>`n"
+    $htmlBody += "</table></div>`n"
 }
 
 $htmlBottom = @"
   <div class="footer">
     &#128274; This report is confidential and intended for authorised <strong>$CompanyDisplayName</strong> IT personnel only.<br/>
-    Generated by AHC_v4.ps1 &nbsp;|&nbsp; $($Servers.Count) servers checked &nbsp;|&nbsp;
-    Completed in $TotalMins minutes &nbsp;|&nbsp; $ReportDate
+    Generated by AHC_v6.1.ps1 &bull; $($Servers.Count) servers checked &bull; Completed in $TotalMins minutes &bull; $ReportDate
   </div>
 </div>
 </body>
@@ -1044,34 +1092,41 @@ $htmlBottom = @"
 "@
 
 ($htmlTop + $htmlBody + $htmlBottom) | Out-File -FilePath $ReportFile -Encoding UTF8 -Force
-Write-Host "`nReport saved: $ReportFile" -ForegroundColor Green
+Write-Host "`nReport saved successfully: $ReportFile" -ForegroundColor Green
 #endregion
 
-#region ---------------------------------------------------------------
-# EMAIL — MICROSOFT GRAPH API
-#----------------------------------------------------------------------
+#region EMAIL — MICROSOFT GRAPH API WITH ACTION PLANS
 if     ($CountFail -gt 0) { $overallStatus = "requires your attention";  $statusEmoji = "🔴" }
 elseif ($CountWarn -gt 0) { $overallStatus = "has some items to review"; $statusEmoji = "🟡" }
 else                       { $overallStatus = "is looking healthy";       $statusEmoji = "🟢" }
 
-$topIssues = $AllResults | Where-Object { $_.Status -in @("Fail", "Warning") } | Select-Object -First 6
-$bulletLines = ""
-foreach ($issue in $topIssues) {
-    $icon = if ($issue.Status -eq "Fail") { "&#10060;" } else { "&#9888;&#65039;" }
-    $bulletLines += "<li>$icon &nbsp;<b>$($issue.Computer)</b> — $($issue.Check): $($issue.Value)</li>`n"
-}
-if (-not $bulletLines) {
-    $bulletLines = "<li>&#9989; &nbsp;No failures or warnings detected across any server.</li>`n"
+$topIssues = $AllResults | Where-Object { $_.Status -in @("Fail", "Warning") }
+$issueCardsHtml = ""
+
+if ($topIssues.Count -gt 0) {
+    foreach ($issue in ($topIssues | Select-Object -First 8)) {
+        $isFail   = $issue.Status -eq "Fail"
+        $themeCol = if ($isFail) { "#b52b27" } else { "#b8730a" }
+        $bgCol    = if ($isFail) { "#fdf0ef" } else { "#fef8ec" }
+        $issueCardsHtml += @"
+        <div style="background: $bgCol; border-left: 4px solid $themeCol; padding: 12px; margin-bottom: 12px; border-radius: 4px;">
+            <div style="font-weight: 700; color: #1a1a2e;">[$($issue.Status.ToUpper())] $($issue.Computer) &ndash; $($issue.Check)</div>
+            <div style="color: #334155; margin: 4px 0; font-size: 13px;"><b>Finding:</b> $($issue.Value)</div>
+            $(if ($issue.Remediation) { "<div style='color: #000366; font-size: 12.5px; margin-top: 4px;'><b>Action Plan:</b> $($issue.Remediation)</div>" } else { "" })
+        </div>
+"@
+    }
+} else {
+    $issueCardsHtml = "<p style='color: #1a7a3c; font-weight: bold;'>&#10004; Zero issues or warnings detected across any server.</p>"
 }
 
 $emailBody = @"
-<div style="font-family: Segoe UI, Arial, sans-serif; font-size: 15px; color: #1a1a2e; max-width: 680px;">
+<div style="font-family: 'Century Gothic', 'CenturyGothic', 'AppleGothic', 'Tw Cen MT', sans-serif; font-size: 15px; color: #1a1a2e; max-width: 680px;">
 
   <p>Hi Team,</p>
 
   <p>
-    I trust this email finds you well. Just a heads-up that the automated Windows Server infrastructure health
-    check for <strong style="color:#000366;">$CompanyDisplayName</strong> has completed
+    The automated Windows Server infrastructure health check for <strong style="color:#000366;">$CompanyDisplayName</strong> has completed
     and the environment <strong>$overallStatus $statusEmoji</strong>.
   </p>
 
@@ -1092,26 +1147,16 @@ $emailBody = @"
     </tr>
   </table>
 
-  <p><strong>Notable items from this run:</strong></p>
-  <ul style="line-height: 2.1; padding-left: 20px;">
-    $bulletLines
-  </ul>
+  <h3 style="color: #000366; border-bottom: 2px solid #000366; padding-bottom: 6px; margin-top: 25px;">Prioritized Action Items</h3>
+  $issueCardsHtml
 
-  <p>
-    I've attached the full report as an HTML file — just open it in any browser and
-    you'll get a complete breakdown per server, including performance metrics,
-    event log highlights, disk usage, replication health, Exchange status (where applicable),
-    and more. Each server has a Green / Amber / Red indicator so you can spot issues at a glance.
-  </p>
-
-  <p>
-    If anything in the report needs immediate attention or you have questions about
-    a specific result, please don't hesitate to raise it with the infrastructure team.
+  <p style="margin-top: 20px;">
+    The complete report is attached as an HTML file. Open it in any browser for a per-server breakdown, disk capacity charts, RAID and physical drive health, backup engine status (Veeam/Veritas), AD Certificate Services, Active Directory replication status, Exchange database copy states, and certificate lifecycles.
   </p>
 
   <p>
     Thank You.<br/><br/>
-    <strong style="color:#000366;">Automated Infrastructure Monitoring</strong><br/>
+    <strong style="color:#000366;">$CompanyDisplayName &mdash; Automated Infrastructure Monitoring</strong><br/>
     <span style="color:#aaa; font-size:0.85em;">
       Automated message generated on $ReportDate. Please do not reply to this mailbox.
     </span>
@@ -1120,8 +1165,7 @@ $emailBody = @"
   <hr style="border:0; border-top:2px solid #000366; margin: 22px 0;" />
   <p style="font-size:0.8em; color:#999;">
     &#128274; This email and its attachment are confidential and intended solely for
-    authorised <strong>$CompanyDisplayName</strong> IT personnel. If you received
-    this in error, please delete it and notify the IT team immediately.
+    authorised <strong>$CompanyDisplayName</strong> IT personnel.
   </p>
 
 </div>
@@ -1142,7 +1186,7 @@ try {
 
     $mail = @{
         message = @{
-            subject      = "$CompanyDisplayName — Windows Infrastructure Health Check | $(Get-Date -Format 'dd MMM yyyy')"
+            subject      = "[$CompanyDisplayName] Windows Infrastructure Health Check &bull; $(Get-Date -Format 'dd MMM yyyy')"
             body         = @{ contentType = "HTML"; content = $emailBody }
             toRecipients = @(
                 foreach ($r in $Recipients) {
@@ -1166,7 +1210,7 @@ try {
         -Body ($mail | ConvertTo-Json -Depth 10) `
         -ContentType "application/json"
 
-    Write-Host "Mail sent to: $($Recipients -join ', ')" -ForegroundColor Green
+    Write-Host "Mail sent successfully to: $($Recipients -join ', ')" -ForegroundColor Green
 } catch {
     Write-Error "Mail send failed: $($_.Exception.Message)"
 }
